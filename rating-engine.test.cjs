@@ -19,3 +19,4 @@ for(const pos of positions){
  }
 }
 console.log('Synthetic rating cases passed:',count);
+

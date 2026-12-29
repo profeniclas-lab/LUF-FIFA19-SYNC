@@ -1,150 +1,53 @@
-/* LUF-FIFA19-SYNC v0.1. No network, no persistent storage. */
+/* Browser interface, local IndexedDB and ZIP export. */
 'use strict';
-const FREE=111592;
-const fifaPos={POR:0,LD:3,DFC:5,LI:7,MD:12,MC:14,MI:16,MCO:18,DC:25};
-const $=id=>document.getElementById(id);
-let output=null;
-function reportLine(lines,message){if(lines.length<250)lines.push(message);}
-function utf16Read(buf) {
- const bytes=new Uint8Array(buf);
- if(bytes.length>=2&&bytes[0]===255&&bytes[1]===254)return new TextDecoder('utf-16le').decode(bytes.subarray(2));
- if(bytes.length>=2&&bytes[0]===254&&bytes[1]===255)return new TextDecoder('utf-16be').decode(bytes.subarray(2));
- return new TextDecoder('utf-8',{fatal:true}).decode(bytes).replace(/^\uFEFF/,'');
-}
-async function fileText(id){const el=$(id);if(!el.files.length)throw Error('Falta seleccionar: '+id);return utf16Read(await el.files[0].arrayBuffer());}
-function parseTSV(text,name){
- const lines=text.replace(/^\uFEFF/,'').split(/\r\n|\n|\r/).filter(x=>x.trim().length);
- if(lines.length<2)throw Error(name+': falta contenido.');
- const cols=lines[0].split('\t').map(v=>v.trim().toLowerCase());
- if(new Set(cols).size!==cols.length)throw Error(name+': encabezados repetidos.');
- if(!cols.includes('playerid')&&!cols.includes('teamid'))throw Error(name+': encabezados incorrectos.');
- const rows=lines.slice(1).map((line,i)=>{
-  const vals=line.split('\t');
-  if(vals.length!==cols.length)throw Error(name+': columnas incorrectas en línea '+(i+2));
-  return Object.fromEntries(cols.map((key,j)=>[key,vals[j].trim()]));
- });
- return {cols,rows};
-}
-function requireCols(table,columns,name){for(const col of columns)if(!table.cols.includes(col))throw Error(name+': falta '+col);}
-function numberId(value,desc){if(!/^\d+$/.test(String(value)))throw Error(desc+': ID inválido ('+value+')');return Number(value);}
-function getRolePositions(original,r){
- const p1=String(r.position1??r.preferredposition1??'').toUpperCase().trim();
- const p2=String(r.position2??r.preferredposition2??'').toUpperCase().trim();
- if(!p1)return null;
- if(!(p1 in fifaPos))throw Error('Posición LUF no reconocida: '+p1);
- if(p2 && !(p2 in fifaPos))throw Error('Segunda posición LUF no reconocida: '+p2);
- const primary=fifaPos[p1],secondary=p2?fifaPos[p2]:-1;
- const originals=['preferredposition1','preferredposition2','preferredposition3','preferredposition4'].map(key=>Number(original[key])).filter(x=>Number.isInteger(x)&&x>=0);
- const newKeys=[primary,...(secondary>=0&&secondary!==primary?[secondary]:[])];
- // Reserve slot 3 for the displaced original primary. FIFA uses -1 for empty.
- const rest=originals.filter(x=>!newKeys.includes(x));
- if(secondary<0){
-   // With only one LUF position, preserve original second position when valid,
-   // unless it equals the displaced original first position.
-   const secondOrig=originals.find((x,i)=>i>0 && x!==primary && x!==originals[0]);
-   if(secondOrig!==undefined){newKeys.push(secondOrig);}
-   else newKeys.push(-1);
- }else if(newKeys.length===1)newKeys.push(-1);
- for(const v of rest)if(newKeys.length<4 && !newKeys.includes(v))newKeys.push(v);
- while(newKeys.length<4)newKeys.push(-1);
- return newKeys.slice(0,4);
-}
-function metric(title,value,kind){const item=document.createElement('div');item.className='panel';item.style.margin='0';item.innerHTML='<small></small><div style="font-weight:850;font-size:25px"></div>';item.children[0].textContent=title;item.children[1].textContent=String(value);if(kind)item.children[1].className=kind;return item;}
-function serializeTSV(table){const lines=[table.cols.join('\t')];for(const row of table.rows)lines.push(table.cols.map(key=>row[key]??'').join('\t'));return lines.join('\r\n')+'\r\n';}
-function encodeUTF16LE(text){const bytes=new Uint8Array(2+text.length*2);bytes[0]=255;bytes[1]=254;for(let i=0;i<text.length;i++){let n=text.charCodeAt(i);bytes[2+i*2]=n&255;bytes[3+i*2]=n>>8;}return bytes;}
-function downloadFile(name,blob){const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),3000);}
+const C=globalThis.SyncCore,$=id=>document.getElementById(id);
+let base=null,reference=null,output=null,pending=null;
+const names={players:'players.txt',links:'teamplayerlinks.txt',teams:'teams.txt'};
+const status=(s,bad=false)=>{$('progress').textContent=s;$('progress').className=bad?'bad':''};
+function openDB(){return new Promise((res,rej)=>{const r=indexedDB.open('luf-fifa19-sync',1);r.onupgradeneeded=()=>r.result.createObjectStore('data');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)});}
+async function dbGet(){const db=await openDB();return new Promise((res,rej)=>{const tx=db.transaction('data'),q=tx.objectStore('data').get('snapshot');q.onsuccess=()=>res(q.result);q.onerror=()=>rej(q.error);tx.oncomplete=()=>db.close();});}
+async function dbPut(snapshot){const db=await openDB();return new Promise((res,rej)=>{const tx=db.transaction('data','readwrite');if(snapshot)tx.objectStore('data').put(snapshot,'snapshot');else tx.objectStore('data').delete('snapshot');tx.oncomplete=()=>{db.close();res()};tx.onerror=()=>{db.close();rej(tx.error)};tx.onabort=()=>{db.close();rej(tx.error)};});}
+function updateBase(){ $('baseState').textContent=base?'Base local cargada. Referencia: '+(reference?'conservada por separado':'pendiente')+'.':'Sin base local guardada.';$('backup').disabled=!base;$('forget').disabled=!base;$('saveBase').disabled=!pending; }
+function invalidate(){output=null;$('download').disabled=true;$('adopt').disabled=true;$('summary').classList.add('hidden');}
+async function read(id){const f=$(id).files[0];if(!f)throw Error('Falta seleccionar '+id);return C.decode(await f.arrayBuffer());}
+async function getCurrent(){const selected=Object.keys(names).filter(id=>$(id).files.length);if(selected.length&&selected.length!==3)throw Error('Seleccioná las tres tablas de FIFA juntas.');if(selected.length===3){const data=Object.fromEntries(await Promise.all(Object.keys(names).map(async k=>[k,await read(k)])));return data;}if(!base)throw Error('Cargá primero las tres tablas FIFA.');return base;}
+function metric(title,value){const e=document.createElement('div');e.className='panel metric';const a=document.createElement('small'),b=document.createElement('strong');a.textContent=title;b.textContent=String(value);e.append(a,b);return e;}
 async function analyze(){
- output=null;$('download').disabled=true;$('summary').classList.add('hidden');$('progress').textContent='Leyendo archivos...';$('analyze').disabled=true;
+ invalidate();$('analyze').disabled=true;status('Leyendo y validando archivos…');
  try{
-  const [pText,lText,tText,uText,cText]=await Promise.all(['players','links','teams','luf','clubs'].map(fileText));
-  const [players,links,teams,luf,clubs]=[[pText,'FIFA players'],[lText,'FIFA links'],[tText,'FIFA teams'],[uText,'LUF players'],[cText,'LUF clubs']].map(([s,n])=>parseTSV(s,n));
-  requireCols(players,['playerid','overallrating','preferredposition1','preferredposition2','preferredposition3','preferredposition4'],'FIFA players');
-  requireCols(links,['playerid','teamid','artificialkey','position','jerseynumber'],'FIFA links');
-  requireCols(teams,['teamid'],'FIFA teams');
-  requireCols(luf,['playerid','teamid'],'LUF players');
-  requireCols(clubs,['teamid'],'LUF clubs');
-  if(links.rows.length!==27000)throw Error('Esperaba 27.000 filas en teamplayerlinks.txt. Se detectaron '+links.rows.length+'. No se modificó nada.');
-  const clubIds=new Set(clubs.rows.map(x=>numberId(x.teamid,'Club LUF')));
-  if(clubIds.has(FREE))throw Error('LUF clubs incluye el ID de libres 111592; eliminá esa fila del listado de clubes.');
-  if(clubIds.size!==clubs.rows.length)throw Error('IDs repetidos en clubes LUF.');
-  const fifaTeams=new Set(teams.rows.map(x=>numberId(x.teamid,'Equipo FIFA')));
-  for(const id of clubIds)if(!fifaTeams.has(id))throw Error('El equipo LUF '+id+' no existe en la tabla FIFA de equipos.');
-  const playerById=new Map();
-  for(const p of players.rows){const id=Number(p.playerid);if(id>0){if(playerById.has(id))throw Error('Jugador FIFA repetido: '+id);playerById.set(id,p);}}
-  const clubRows=new Map();
-  for(const r of links.rows){const id=Number(r.playerid),team=Number(r.teamid);if(id>0 && (clubIds.has(team)||team===FREE)){if(!clubRows.has(id))clubRows.set(id,[]);clubRows.get(id).push(r);}}
-  const seen=new Set(),audit=[],issues=[],counts={all:0,transfers:0,free:0,position:0,unchanged:0,unresolved:0,overallPending:0};
-  const selection=$('positions').checked,freeChange=$('allowFree').checked;
-  for(const entry of luf.rows){
-   const id=numberId(entry.playerid,'LUF playerid'),destination=numberId(entry.teamid,'LUF teamid');
-   if(id===0){issues.push('ID cero no admitido en LUF.');counts.unresolved++;continue;}
-   if(seen.has(id)){issues.push('LUF contiene jugador duplicado: '+id);counts.unresolved++;continue;}
-   seen.add(id);counts.all++;
-   if(!clubIds.has(destination)&&destination!==FREE){issues.push('Jugador '+id+': destino '+destination+' no está en los clubes LUF.');counts.unresolved++;continue;}
-   const source=clubRows.get(id)||[];
-   const fifaPlayer=playerById.get(id);
-   if(!fifaPlayer){issues.push('Jugador '+id+' no existe en players.txt FIFA.');counts.unresolved++;continue;}
-   const current=source.length===1?Number(source[0].teamid):null;
-   if(source.length!==1){issues.push('Jugador '+id+': '+source.length+' vínculos de club/libre en FIFA; transferencia omitida por ambigüedad.');counts.unresolved++;continue;}
-   if(destination===FREE&&!freeChange){counts.unchanged++;continue;}
-   if(destination!==current){
-     source[0].teamid=String(destination);
-     if(destination===FREE){source[0].position='29';source[0].jerseynumber='99';counts.free++;}
-     else if(current===FREE){source[0].position='29';source[0].jerseynumber='99';}
-     counts.transfers++;reportLine(audit,'TRANSFERENCIA '+id+' · '+current+' → '+destination);
-   }else counts.unchanged++;
-   if(selection){
-     const proposed=getRolePositions(fifaPlayer,entry);
-     if(proposed){
-       const old=['preferredposition1','preferredposition2','preferredposition3','preferredposition4'].map(k=>Number(fifaPlayer[k]));
-       if(proposed.some((v,j)=>v!==old[j])){
-        ['preferredposition1','preferredposition2','preferredposition3','preferredposition4'].forEach((k,j)=>fifaPlayer[k]=String(proposed[j]));
-        counts.position++;reportLine(audit,'POSICIONES '+id+' · '+old.join('/')+' → '+proposed.join('/'));
-       }
-     }
-   }
-   if(entry.overallrating!==undefined&&entry.overallrating!==''){
-     if(!Number.isFinite(Number(entry.overallrating))){issues.push('Jugador '+id+': overall LUF inválido.');}
-     else if(Math.round(Number(entry.overallrating))!==Number(fifaPlayer.overallrating))counts.overallPending++;
-   }
-  }
-  // Ensure no team link uniquely points to a player that LUF has placed at another club.
-  const activePerTeam=new Map();
-  for(const r of links.rows){const tid=Number(r.teamid);if(clubIds.has(tid)){activePerTeam.set(tid,(activePerTeam.get(tid)||0)+1);}}
-  const crowded=[...activePerTeam].filter(x=>x[1]>33).sort((a,b)=>b[1]-a[1]);
-  if(crowded.length)issues.push('Clubes con más de 33 vínculos (no ajustados automáticamente): '+crowded.slice(0,20).map(x=>x.join(':')).join(', '));
-  const summary=[
-    'Jugadores LUF: '+counts.all,'Clubes LUF: '+clubIds.size,'Jugadores FIFA activos: '+playerById.size,
-    'Transferencias registradas: '+counts.transfers,'Nuevos agentes libres: '+counts.free,
-    'Cambios de posiciones: '+counts.position,'Overalls distintos pendientes (no aplicados): '+counts.overallPending,
-    'Jugadores sin transferencia segura: '+counts.unresolved,
-    'Clubes con más de 33 vínculos: '+crowded.length,'Filas de vínculos FIFA conservadas: '+links.rows.length,
-    '', 'NOTA: una transferencia no cambia automáticamente el once inicial del equipo.',
-    'NOTA: no se modifica el overall ni los atributos hasta validar el motor completo.','',
-    'INCIDENCIAS: '+issues.length,...issues.slice(0,150),'',
-    'MUESTRA DE CAMBIOS:',...audit
-  ].join('\n');
-  output={
-   players:encodeUTF16LE(serializeTSV(players)),links:encodeUTF16LE(serializeTSV(links)),
-   teams:encodeUTF16LE(serializeTSV(teams)),audit:summary,
-   counts,issues
-  };
-  $('metrics').replaceChildren(...[
-   metric('Jugadores leídos',counts.all),metric('Transferencias',counts.transfers,'good'),
-   metric('Posiciones cambiadas',counts.position),metric('Overalls por sincronizar',counts.overallPending),
-   metric('Casos sin resolver',counts.unresolved,counts.unresolved?'bad':'good'),metric('Clubes > 33 jugadores',crowded.length,crowded.length?'bad':'good')
-  ]);
-  $('report').textContent=summary;$('summary').classList.remove('hidden');$('download').disabled=!!counts.unresolved||!!crowded.length;
-  $('progress').textContent=(counts.unresolved||crowded.length)?'Auditoría completada. Corregí los conflictos antes de generar importación.':'Auditoría completada. Los archivos están preparados para descargar.';
- }catch(e){$('progress').textContent='Error: '+(e?.message||e);$('progress').className='bad';}
- finally{$('analyze').disabled=false;}
+  const current=await getCurrent(),ref=$('reference').files.length?await read('reference'):reference||current.players;
+  const [luf,clubs]=await Promise.all([read('luf'),read('clubs')]);await new Promise(r=>setTimeout(r,20));
+  output=C.sync({...current,luf,clubs,reference:ref},{positions:$('positions').checked,ratings:$('ratings').checked,overflow:$('overflow').checked,teamRatings:$('teamRatings').checked});
+  pending={base:current,reference:ref};updateBase();
+  const s=output.stats;
+  $('metrics').replaceChildren(...[['Jugadores LUF',s.jugadores],['Transferencias LUF',s.transferencias],['Overalls ajustados',s.overalls],['Posiciones ajustadas',s.posiciones],['Clubes actualizados',s.clubesActualizados],['Excedentes',s.excedentes],['Incidencias',output.issues.length]].map(([k,v])=>metric(k,v)));
+  $('report').textContent=output.detail;$('summary').classList.remove('hidden');
+  $('download').disabled=!output.ok;$('adopt').disabled=!output.ok;
+  status(output.ok?'Auditoría superada. Podés descargar el paquete.':'Importación bloqueada. Revisá las incidencias.',!output.ok);
+ }catch(e){status('Error: '+e.message,true)}finally{$('analyze').disabled=false;}
 }
-$('analyze').addEventListener('click',analyze);
-$('reset').addEventListener('click',()=>{output=null;$('download').disabled=true;$('summary').classList.add('hidden');$('progress').textContent='';$('progress').className='';});
-$('download').addEventListener('click',()=>{
- if(!output||output.counts.unresolved||output.issues.some(x=>x.startsWith('Clubes con más')))return;
- // Download the only modified import tables. The user imports these separately in DB Master.
- downloadFile('playersoriginal_LUF_SYNC.txt',new Blob([output.players],{type:'application/octet-stream'}));
- setTimeout(()=>downloadFile('teamplayerlinks_LUF_SYNC.txt',new Blob([output.links],{type:'application/octet-stream'})),650);
- setTimeout(()=>downloadFile('LUF_AUDITORIA.txt',new Blob([output.audit],{type:'text/plain;charset=utf-8'})),1300);
-});
+const crcTable=Uint32Array.from({length:256},(_,i)=>{let c=i;for(let j=0;j<8;j++)c=c&1?0xedb88320^(c>>>1):c>>>1;return c>>>0});
+function crc32(bytes){let c=0xffffffff;for(const b of bytes)c=crcTable[(c^b)&255]^(c>>>8);return (c^0xffffffff)>>>0;}
+const enc=new TextEncoder();
+function zip(files){
+ const chunks=[],central=[];let offset=0,cs=0;
+ for(const [name,value] of Object.entries(files)){
+  const n=enc.encode(name),b=typeof value==='string'?enc.encode(value):value,crc=crc32(b);
+  const h=new Uint8Array(30+n.length),d=new DataView(h.buffer);d.setUint32(0,0x04034b50,true);d.setUint16(4,20,true);d.setUint16(6,0x800,true);d.setUint32(14,crc,true);d.setUint32(18,b.length,true);d.setUint32(22,b.length,true);d.setUint16(26,n.length,true);h.set(n,30);
+  const c=new Uint8Array(46+n.length),v=new DataView(c.buffer);v.setUint32(0,0x02014b50,true);v.setUint16(4,20,true);v.setUint16(6,20,true);v.setUint16(8,0x800,true);v.setUint32(16,crc,true);v.setUint32(20,b.length,true);v.setUint32(24,b.length,true);v.setUint16(28,n.length,true);v.setUint32(42,offset,true);c.set(n,46);
+  chunks.push(h,b);central.push(c);offset+=h.length+b.length;cs+=c.length;
+ }
+ const e=new Uint8Array(22),v=new DataView(e.buffer);v.setUint32(0,0x06054b50,true);v.setUint16(8,central.length,true);v.setUint16(10,central.length,true);v.setUint32(12,cs,true);v.setUint32(16,offset,true);
+ return new Blob([...chunks,...central,e],{type:'application/zip'});
+}
+function download(name,blob){const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),3000);}
+function exportFiles(){if(!output?.ok)return;const files={};for(const k of Object.keys(names))files['IMPORTAR/'+names[k]]=C.encode(C.serialize(output[k]));files['AUDITORIA/resumen.txt']=output.detail;files['AUDITORIA/jugadores.tsv']=output.audit;files['AUDITORIA/clubes.tsv']=output.teamAudit;files['LEEME.txt']='Hacé una copia del Squad. Importá las tres tablas en Revolution DB Master 19 y guardá en un Squad nuevo. No importes la carpeta de auditoría. Probá primero en amistoso; no se ha validado este Squad dentro del juego. Si tus préstamos no están vacíos, vacialos en una copia antes de sincronizar.\n';download('LUF_FIFA19_SYNC_importacion.zip',zip(files));}
+async function persist(snapshot){await dbPut(snapshot);base=snapshot.base;reference=snapshot.reference;pending=null;for(const k of ['players','links','teams','reference'])$(k).value='';updateBase();}
+$('analyze').onclick=analyze;
+$('download').onclick=exportFiles;
+$('saveBase').onclick=async()=>{if(!pending)return;try{if(base&&!confirm('¿Guardar estas tablas como base actual? La referencia anterior se conserva salvo que hayas seleccionado otra explícitamente.'))return;await persist(pending);status('Base actual y referencia guardadas en este navegador.');}catch(e){status('No se pudo guardar: '+e.message,true)}};
+$('adopt').onclick=async()=>{if(!output?.ok)return;if(!confirm('Usá esta opción solamente después de importar y comprobar el Squad en FIFA 19. ¿Confirmás que funcionó?'))return;try{const snapshot={base:Object.fromEntries(Object.keys(names).map(k=>[k,C.serialize(output[k])])),reference:pending?.reference||reference};if(!snapshot.reference)throw Error('Falta referencia');await persist(snapshot);invalidate();status('Resultado guardado como base actual. La referencia original se mantiene.');}catch(e){status('No se pudo guardar: '+e.message,true)}};
+$('backup').onclick=()=>{if(!base)return;download('LUF_FIFA19_SYNC_respaldo.zip',zip({...Object.fromEntries(Object.keys(names).map(k=>['BASE/'+names[k],C.encode(base[k])])), 'REFERENCIA/players.txt':C.encode(reference||base.players)}));};
+$('forget').onclick=async()=>{if(!confirm('¿Eliminar únicamente la copia local de este navegador? Conservá un respaldo ZIP.'))return;try{await dbPut(null);base=reference=pending=null;invalidate();updateBase();status('Copia local eliminada.');}catch(e){status(e.message,true)}};
+for(const k of ['players','links','teams','reference','luf','clubs','positions','ratings','overflow','teamRatings'])$(k).addEventListener('change',()=>{invalidate();status('Archivos u opciones modificados. Volvé a analizar.');pending=null;updateBase();});
+dbGet().then(s=>{if(s){base=s.base;reference=s.reference;}updateBase();}).catch(e=>{updateBase();$('baseState').textContent='Almacenamiento local no disponible; podés usar archivos manualmente.'});

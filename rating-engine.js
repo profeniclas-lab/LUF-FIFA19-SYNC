@@ -1,4 +1,4 @@
-/* Experimental FIFA 19 rating engine. No automatic export integration yet. */
+/* FIFA 19 rating engine: position-weighted, deterministic reference-based adjustment. */
 (function(root){
 'use strict';
 const groups={
@@ -24,7 +24,10 @@ function evolve(reference,target,pos=Number(reference.preferredposition1)){
  target=Math.round(target);
  const originalPos=Number(reference.preferredposition1), originalRating=Number(reference.overallrating);
  if(!Number.isInteger(originalRating)||originalRating<1||originalRating>99)throw Error('Overall original invalido');
- const m=clamp(originalRating-Math.floor((raw(reference,originalPos)+50)/100),-5,5);
+ const oldModifier=Number(reference.modifier);
+ const calibrated=originalRating-Math.floor((raw(reference,originalPos)+50)/100);
+ // Preserve a valid existing modifier when it already reproduces the stored rating.
+ const m=Number.isInteger(oldModifier)&&oldModifier>=-5&&oldModifier<=5&&rating(reference,originalPos,oldModifier)===originalRating?oldModifier:clamp(calibrated,-5,5);
  const p={...reference,modifier:String(m),preferredposition1:String(pos)};
  const entries=Object.entries(weights(pos));
  if(entries.reduce((s,x)=>s+x[1],0)!==100)throw Error('Pesos invalidos');
@@ -44,7 +47,8 @@ function evolve(reference,target,pos=Number(reference.preferredposition1)){
  }
  if(rating(p,pos,m)!==target)throw Error('Objetivo no alcanzable con modifier fijo');
  p.overallrating=String(target);
- return {player:p,modifier:m,before,after:target,changes:entries.filter(([k])=>String(reference[k])!==p[k]).map(([k])=>({attribute:k,old:Number(reference[k]),new:Number(p[k])}))};
+ return {player:p,modifier:m,calibrationResidual:originalRating-rating(reference,originalPos,m),before,after:target,changes:entries.filter(([k])=>String(reference[k])!==p[k]).map(([k])=>({attribute:k,old:Number(reference[k]),new:Number(p[k])}))};
 }
 root.Fifa19Rating={weights,raw,rating,evolve};
 })(typeof module!=='undefined'?module.exports:globalThis);
+
