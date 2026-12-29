@@ -3,7 +3,7 @@
 'use strict';
 const R=typeof module!=='undefined'?require('./rating-engine.js').Fifa19Rating:root.Fifa19Rating;
 const SC=typeof module!=='undefined'?require('./schema.js').SyncSchema:root.SyncSchema;
-const FREE='111592', LIMIT=33, POS={POR:0,LD:3,DFC:5,LI:7,MD:12,MC:14,MI:16,MCO:18,DC:25};
+const FREE='111592', LIMIT=52, POS={POR:0,LD:3,DFC:5,LI:7,MD:12,MC:14,MI:16,MCO:18,DC:25};
 const PK=Array.from({length:4},(_,i)=>'preferredposition'+(i+1));
 const ATTR=[...new Set([0,2,3,5,7,8,10,12,14,16,18,21,23,25,27].flatMap(p=>Object.keys(R.weights(p))))];
 const ALLOWED=new Set([...Object.values(POS),2,8,10,21,23,27]);
@@ -149,16 +149,7 @@ function sync(input,options={}){
   const rows=roster.get(club)||[];
   if(rows.length>LIMIT){
    const count=rows.length-LIMIT;stats.clubesExcedidos++;stats.excedentes+=count;
-   if(!options.overflow){issues.push('Club '+club+' ('+tm.get(club).teamname+'): '+rows.length+' jugadores, máximo '+LIMIT);continue;}
-   let gks=rows.filter(r=>goalie(r,pm)).length;
-   const candidates=rows.filter(r=>seen.has(r.playerid)).sort((a,b)=>-compareQuality(a,b,pm));
-   let released=0;
-   for(const r of candidates){if(released>=count)break;if(goalie(r,pm)&&gks<=1)continue;
-    if(goalie(r,pm))gks--;rows.splice(rows.indexOf(r),1);r.teamid=FREE;r.position='29';r.jerseynumber='99';
-    if(!roster.has(FREE))roster.set(FREE,[]);roster.get(FREE).push(r);released++;affected.add(club);stats.libres++;
-    audit.push({playerid:r.playerid,desde:club,hacia:FREE,overallAntes:pm.get(r.playerid).overallrating,overallDespues:pm.get(r.playerid).overallrating,atributos:'Excedente de cupo autorizado'});
-   }
-   if(released<count)issues.push('Club '+club+': no hay suficientes jugadores LUF liberables sin perjudicar el portero.');
+   issues.push('Club '+club+' ('+tm.get(club).teamname+'): '+rows.length+' jugadores, máximo '+LIMIT+'. No se libera ningún jugador automáticamente.');
   }
   if(rows.length<18)issues.push('Club '+club+' ('+tm.get(club).teamname+'): solo '+rows.length+' jugadores (mínimo 18).');
   if(!rows.some(r=>goalie(r,pm)))issues.push('Club '+club+' ('+tm.get(club).teamname+'): sin portero.');
@@ -191,7 +182,7 @@ function sync(input,options={}){
   if(new Set(starters.map(r=>r.position)).size!==11||used.size!==rows.length||roles.some(k=>!starters.some(r=>r.playerid===team[k])))issues.push('Control de alineación fallido: '+club);
  }
  if(stats.residual)warnings.push(stats.residual+' jugadores: la referencia tenía un overall no reproducible con modifier ±5; se limitó la calibración y se alcanzó el objetivo ajustando atributos.');
- if(stats.excedentes&&options.overflow)warnings.push(stats.excedentes+' excedentes previstos: los agentes libres en FIFA pueden diferir de LUF.');
+
  warnings.push('El overall de club es una estimación (promedio entero inferior de los 16 mejores), no una fórmula oficial confirmada.');
  validateSchema(p,'players');validateSchema(l,'teamplayerlinks');validateSchema(t,'teams');
  const detail=Object.entries(stats).map(([k,v])=>k+': '+v).join('\n')+'\n\nINCIDENCIAS ('+issues.length+')\n'+issues.join('\n')+'\n\nOBSERVACIONES\n'+warnings.join('\n');
